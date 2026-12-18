@@ -5,7 +5,10 @@ name: Release SourceMod plugin
 #   recreated on this commit;
 # - push of a tag: the release of that tag (created, or its assets replaced).
 # One archive per build artifact: <repo>-<version>-<label>.tar.gz, where <label> is the
-# artifact name without "package-" (package-sm1.13 -> <repo>-latest-sm1.13.tar.gz).
+# artifact name without "package-" (package-sm1.13 -> <repo>-latest-sm1.13.tar.gz), or
+# <repo>-<version>.tar.gz for an artifact named "package" (one archive for every
+# SourceMod version, e.g. an include library). With prepackaged, the .tar.gz files found
+# in the artifacts are released as they are.
 #
 # Replaces the per-repository "tag" job and svenstaro/upload-release-action:
 # - rickstaa/action-create-tag is a Docker action: Docker Hub answered 401 on
@@ -32,6 +35,10 @@ on:
         description: "Glob of the build artifacts to release, one archive per artifact"
         default: "package-sm*"
         type: string
+      prepackaged:
+        description: "The artifacts already hold the .tar.gz archives to release, as named by the caller"
+        default: false
+        type: boolean
 
 jobs:
   release:
@@ -49,6 +56,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       ARTIFACT_PATTERN: ${{ inputs.artifact-pattern }}
+      PREPACKAGED: ${{ inputs.prepackaged }}
       REPO_NAME: ${{ github.event.repository.name }}
     steps:
       - name: Download artifacts
@@ -95,11 +103,19 @@ jobs:
           fi
           echo "RELEASE_TAG=$version" >> "$GITHUB_ENV"
           mkdir -p dist
-          for dir in artifacts/*/; do
-            label="$(basename "$dir")"
-            label="${label#package-}"
-            tar -czf "dist/${REPO_NAME}-${version}-${label}.tar.gz" -C "$dir" .
-          done
+          if [[ "${PREPACKAGED}" == "true" ]]; then
+            find artifacts -type f -name '*.tar.gz' -exec cp -t dist/ {} +
+          else
+            for dir in artifacts/*/; do
+              label="$(basename "$dir")"
+              if [[ "$label" == "package" ]]; then
+                archive="${REPO_NAME}-${version}.tar.gz"
+              else
+                archive="${REPO_NAME}-${version}-${label#package-}.tar.gz"
+              fi
+              tar -czf "dist/${archive}" -C "$dir" .
+            done
+          fi
           ls -l dist
 
       - name: Release

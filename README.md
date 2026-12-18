@@ -17,3 +17,7 @@ Shared CI Workflow for organization projects
       actions: read
     uses: srcdslab/ci-workflows/.github/workflows/shared_release_plugin.yml@v1
   ```
+
+  An artifact named `package` gives a single `<repo>-<version>.tar.gz` (include libraries).
+  With `artifact-pattern` + `prepackaged: true`, the `.tar.gz` files the caller already
+  built are released as they are.
