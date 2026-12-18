@@ -1,0 +1,152 @@
+name: Release SourceMod plugin
+
+# Publishes the packages built by the caller's build job as a GitHub release:
+# - push or workflow_dispatch on the default branch: the rolling "latest" release,
+#   recreated on this commit;
+# - push of a tag: the release of that tag (created, or its assets replaced).
+# One archive per build artifact: <repo>-<version>-<label>.tar.gz, where <label> is the
+# artifact name without "package-" (package-sm1.13 -> <repo>-latest-sm1.13.tar.gz).
+#
+# Replaces the per-repository "tag" job and svenstaro/upload-release-action:
+# - rickstaa/action-create-tag is a Docker action: Docker Hub answered 401 on
+#   2026-12-16 (FixHolidayGifts), after "latest" had already been deleted, leaving the
+#   repository without any release;
+# - svenstaro/upload-release-action read back the "latest" release the tag job had
+#   deleted 30 s earlier and failed with a 404 (KnockbackRestrict-discord 2026-11-25,
+#   LagCompensation 2026-12-18).
+# Here the release is only touched once the packages exist, in one step, and the
+# whole delete + create is retried.
+#
+# Usage, after a build job that uploads package-sm* artifacts:
+#   release:
+#     needs: build
+#     permissions:
+#       contents: write
+#       actions: read
+#     uses: srcdslab/ci-workflows/.github/workflows/shared_release_plugin.yml@v1
+
+on:
+  workflow_call:
+    inputs:
+      artifact-pattern:
+        description: "Glob of the build artifacts to release, one archive per artifact"
+        default: "package-sm*"
+        type: string
+
+jobs:
+  release:
+    name: Release
+    if: github.ref_type == 'tag' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    # Two pushes close together would delete each other's "latest" release.
+    concurrency:
+      group: release-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ARTIFACT_PATTERN: ${{ inputs.artifact-pattern }}
+      REPO_NAME: ${{ github.event.repository.name }}
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.artifact-pattern }}
+          path: artifacts
+
+      # download-artifact v8 extracts a single matching artifact straight into `path`,
+      # without a folder named after it (FixVScriptArrayNetProps, 2026-12-16): put it back
+      # in its own folder so every artifact is packaged the same way.
+      - name: One folder per artifact
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # ARTIFACT_PATTERN is a glob, matched as such
+          # shellcheck disable=SC2254
+          matches() { case "$1" in $ARTIFACT_PATTERN) return 0 ;; esac; return 1; }
+          for dir in artifacts/*/; do
+            if matches "$(basename "$dir")"; then
+              exit 0
+            fi
+          done
+          names=()
+          while read -r name; do
+            if matches "$name"; then
+              names+=("$name")
+            fi
+          done < <(gh api "repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" --jq '.artifacts[].name' | sort -u)
+          if [[ ${#names[@]} -ne 1 ]]; then
+            echo "::error::Expected one folder per artifact, or a single artifact (found: ${names[*]:-none})"
+            exit 1
+          fi
+          mkdir -p "/tmp/${names[0]}"
+          mv artifacts/* "/tmp/${names[0]}/"
+          mv "/tmp/${names[0]}" "artifacts/${names[0]}"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          version="latest"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME}"
+          fi
+          echo "RELEASE_TAG=$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+          for dir in artifacts/*/; do
+            label="$(basename "$dir")"
+            label="${label#package-}"
+            tar -czf "dist/${REPO_NAME}-${version}-${label}.tar.gz" -C "$dir" .
+          done
+          ls -l dist
+
+      - name: Release
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(*.tar.gz)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::No package to release"
+            exit 1
+          fi
+
+          retry() {
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if "$@"; then
+                return 0
+              fi
+              echo "::warning::Attempt ${attempt} of $1 failed, retrying in $((attempt * 15)) s"
+              sleep $((attempt * 15))
+            done
+            return 1
+          }
+
+          # Rolling release: drop the old one and its tag, then create both again on this
+          # commit with the packages in a single call.
+          publish_latest() {
+            gh release delete latest --cleanup-tag --yes || true
+            # The tag may exist without a release
+            gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/latest" > /dev/null 2>&1 || true
+            gh release create latest "${files[@]}" --target "${GITHUB_SHA}" --notes "" --latest
+          }
+
+          # Versioned release: keep it if it exists, replace its packages.
+          publish_tag() {
+            if gh release view "${RELEASE_TAG}" > /dev/null 2>&1; then
+              gh release upload "${RELEASE_TAG}" "${files[@]}" --clobber
+            else
+              gh release create "${RELEASE_TAG}" "${files[@]}" --verify-tag --notes "" --latest
+            fi
+          }
+
+          if [[ "${RELEASE_TAG}" == "latest" ]]; then
+            retry publish_latest
+          else
+            retry publish_tag
+          fi
+          # Informative only: a read right after the write can still see the old state
+          gh release view "${RELEASE_TAG}" --json tagName,assets --jq '"\(.tagName): \(.assets | map(.name) | join(", "))"' || true
